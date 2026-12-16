@@ -55,12 +55,23 @@ html, body {
     text-align: center;
     font-weight: bold;
     font-size: 1.2rem;
-    margin-bottom: 1rem;
+    margin-bottom: 0.5rem;
+}
+
+.player-status {
+    font-family: var(--fonte-frase);
+    font-size: 0.85rem;
+    color: #f5a623;
+    min-height: 1.2rem;
+    margin-bottom: 0.75rem;
+    text-align: center;
+    z-index: 2;
+    position: relative;
 }
 
 .player-audio { 
     width: 100%; 
-    max-width: 600px; 
+    max-width: 600px;
     z-index: 2; 
     position: relative; 
 }
@@ -99,7 +110,8 @@ html, body {
 <div class="player-container">
     <div class="player-logo"></div>
     <div class="player-phrase"><span>Clique e ouça!<br>Rádio Diversidade Poa</span></div>
-    <audio id="radioPlayer" autoplay controls class="player-audio" src="https://fpsnew2.listen2myradio.com:2199/listen.php?ip=212.84.160.3&port=8029&type=s1"></audio>
+    <div id="playerStatus" class="player-status">Clique no play para ouvir a rádio</div>
+    <audio id="radioPlayer" autoplay controls preload="none" class="player-audio" src="https://fpsnew2.listen2myradio.com:2199/listen.php?ip=212.84.160.3&port=8029&type=s1"></audio>
     <div class="classificacao-container">
         <img src="https://raw.githubusercontent.com/radio-diversidade-poa/player_radio_diversidade_poa_listen2myradio/main/images/selo-livre.png" alt="L" class="selo-l">
         <span class="classificacao-texto">Classificação Indicativa: Livre</span>
@@ -108,48 +120,47 @@ html, body {
 </div>
 
 <script>
+const STREAM_URL = 'https://diversidadepoa.listen2myshow.com/';
+const BASE_RETRY_MS = 4000;
+const MAX_RETRY_MS = 20000;
+const STALL_CHECK_MS = 3000;
+const STALL_LIMIT_MS = 12000;
+
 const radioPlayer = document.getElementById('radioPlayer');
-
-// FUNÇÃO DE RECONEXÃO AUTOMÁTICA (O VIGIA)
-function tentarReconectar() {
-    setTimeout(() => {
-        console.log("Tentando recuperar o sinal da rádio...");
-        // Recarrega o link puro para limpar qualquer travamento de buffer
-        const srcAtual = radioPlayer.src;
-        radioPlayer.src = "";
-        radioPlayer.src = srcAtual;
-        radioPlayer.load();
-        radioPlayer.play().catch(e => console.log("Aguardando rede para dar play..."));
-    }, 3000); // Espera 3 segundos para a internet respirar e reconecta
-}
-
-// Escuta se o fluxo parou por erro de rede
-radioPlayer.addEventListener('error', tentarReconectar);
-
-// Escuta se o player ficou mudo ou parado esperando dados
-radioPlayer.addEventListener('waiting', () => {
-    // Força o play se ele ficar congelado em modo de espera
-    radioPlayer.play().catch(e => console.log("Aguardando buffer..."));
-});
-
-// Mantido por segurança para o caso do servidor reiniciar do zero
-radioPlayer.addEventListener('ended', tentarReconectar);
-
+const playerStatus = document.getElementById('playerStatus');
 const canvas = document.getElementById('audioVisualizer');
 const ctx = canvas.getContext('2d');
-function resizeCanvas() { 
-    canvas.width = canvas.clientWidth; 
-    canvas.height = canvas.clientHeight; 
+
+let reconnectTimer = null;
+let watchdogTimer = null;
+let userPausedManually = false;
+let isReconnecting = false;
+let retryAttempt = 0;
+let lastProgressTime = Date.now();
+let lastObservedTime = 0;
+let animating = false;
+let hue = 260;
+let bars = [];
+
+function setStatus(text) {
+    playerStatus.textContent = text || '';
+}
+
+function resizeCanvas() {
+    canvas.width = canvas.clientWidth;
+    canvas.height = canvas.clientHeight;
+    if (bars.length === 0) {
+        bars = Array.from({ length: 60 }, () => Math.random() * Math.max(canvas.height, 20));
+    }
 }
 window.addEventListener('resize', resizeCanvas);
 resizeCanvas();
 
-let hue = 260;
-let bars = Array.from({length: 60}, () => Math.random() * canvas.height);
-let animating = false;
-
 function draw() {
-    if (!animating) { ctx.clearRect(0, 0, canvas.width, canvas.height); return; }
+    if (!animating) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        return;
+    }
     requestAnimationFrame(draw);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     const barWidth = canvas.width / bars.length;
@@ -162,10 +173,146 @@ function draw() {
         ctx.fillRect(x, canvas.height - bars[i], barWidth - 2, bars[i]);
         x += barWidth;
     }
-    hue += 0.5; if (hue > 360) hue = 0;
+    hue += 0.5;
+    if (hue > 360) hue = 0;
 }
-radioPlayer.addEventListener('play', () => { animating = true; draw(); });
-radioPlayer.addEventListener('pause', () => { animating = false; ctx.clearRect(0, 0, canvas.width, canvas.height); });
+
+function clearReconnectTimer() {
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+}
+
+function getStreamUrl() {
+    const sep = STREAM_URL.includes('?') ? '&' : '?';
+    return `${STREAM_URL}${sep}t=${Date.now()}`;
+}
+
+function getBackoffDelay() {
+    const delay = BASE_RETRY_MS * Math.pow(1.5, Math.min(retryAttempt, 4));
+    return Math.min(delay, MAX_RETRY_MS);
+}
+
+function startPlayback(freshUrl) {
+    if (userPausedManually) return;
+    clearReconnectTimer();
+    isReconnecting = true;
+
+    if (freshUrl) {
+        radioPlayer.pause();
+        radioPlayer.src = getStreamUrl();
+        radioPlayer.load();
+    }
+
+    lastProgressTime = Date.now();
+    lastObservedTime = radioPlayer.currentTime;
+
+    const playPromise = radioPlayer.play();
+    if (playPromise && typeof playPromise.then === 'function') {
+        playPromise
+            .then(() => {
+                retryAttempt = 0;
+                isReconnecting = false;
+                lastProgressTime = Date.now();
+                setStatus('Você está ouvindo a nossa programação');
+            })
+            .catch((err) => {
+                isReconnecting = false;
+                if (err && err.name === 'NotAllowedError') {
+                    userPausedManually = true;
+                    setStatus('Clique no play para ouvir a rádio');
+                    return;
+                }
+                scheduleReconnect('Oscilação no sinal — reconectando...');
+            });
+    }
+}
+
+function scheduleReconnect(message) {
+    if (userPausedManually) return;
+    if (reconnectTimer) return;
+
+    isReconnecting = true;
+    retryAttempt += 1;
+    setStatus(message || 'Reconectando o sinal...');
+
+    const waitMs = getBackoffDelay();
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (userPausedManually) {
+            isReconnecting = false;
+            return;
+        }
+        startPlayback(true);
+    }, waitMs);
+}
+
+radioPlayer.addEventListener('timeupdate', () => {
+    if (radioPlayer.currentTime !== lastObservedTime) {
+        lastObservedTime = radioPlayer.currentTime;
+        lastProgressTime = Date.now();
+    }
+});
+
+radioPlayer.addEventListener('playing', () => {
+    userPausedManually = false;
+    isReconnecting = false;
+    retryAttempt = 0;
+    lastProgressTime = Date.now();
+    lastObservedTime = radioPlayer.currentTime;
+    clearReconnectTimer();
+    setStatus('Você está ouvindo a nossa programação');
+    animating = true;
+    draw();
+});
+
+radioPlayer.addEventListener('pause', () => {
+    animating = false;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    if (isReconnecting || reconnectTimer) {
+        return;
+    }
+
+    userPausedManually = true;
+    clearReconnectTimer();
+    setStatus('Clique no play para ouvir a rádio');
+});
+
+radioPlayer.addEventListener('error', () => {
+    if (!userPausedManually) {
+        scheduleReconnect('Falha no fluxo de áudio — reconectando...');
+    }
+});
+
+radioPlayer.addEventListener('ended', () => {
+    if (!userPausedManually) {
+        scheduleReconnect('Transmissão interrompida — reconectando...');
+    }
+});
+
+window.addEventListener('online', () => {
+    if (!userPausedManually) {
+        retryAttempt = 0;
+        clearReconnectTimer();
+        startPlayback(true);
+    }
+});
+
+watchdogTimer = setInterval(() => {
+    if (userPausedManually || radioPlayer.paused || isReconnecting || reconnectTimer) {
+        return;
+    }
+    const elapsedWithoutProgress = Date.now() - lastProgressTime;
+    if (elapsedWithoutProgress >= STALL_LIMIT_MS) {
+        scheduleReconnect('Áudio travou — tentando retomar automaticamente...');
+    }
+}, STALL_CHECK_MS);
+
+window.addEventListener('load', () => {
+    startPlayback(false);
+});
 </script>
 </body>
 </html>
